@@ -36,13 +36,20 @@ using GetBlockFn = const void *(*)(void *, const BlockPos &);
 using UseItemOnFn = std::uint32_t (*)(void *, void *, const BlockPos *, std::uint8_t,
                                       const Vec3 *, std::uint32_t, const void *, bool);
 
+using TurnFn = void (*)(void *, Vec2 *);
+TurnFn applyTurn;
+
 TickFn tickOriginal;
 UseItemOnFn gameUseOriginal, survivalUseOriginal;
 CarriedFn getCarried;
 GetBlockFn getBlock;
 
 // Settings from the mod menu
-std::atomic<bool> enabled{false}, lookDown{true}, lockY{false};
+std::atomic<bool> lockY{false}, skipCheck{false};
+std::atomic<bool> moduleOn{false}, showShortcut{true}, shortcutOn{false};
+std::atomic<int> placeDelay{0};
+// 0 Normal (at the block), 1 Down, 2 Backward, 3 None
+std::atomic<int> headMode{0};
 std::atomic<float> turnSpeed{90.0f}, extend{0.5f};
 
 // Learned from the player's first manual block placement
@@ -54,9 +61,10 @@ bool hitIsRelative;
 
 // Game thread only
 bool active, placing;
-float savedPitch;
 int levelY;
-Vec3 lastPos;
+Vec3 lastPos, aim;
+bool hasAim;
+float backYaw;
 
 template <class T> T &field(const void *obj, std::size_t offset) {
     return *reinterpret_cast<T *>(reinterpret_cast<std::uintptr_t>(obj) + offset);
@@ -110,14 +118,67 @@ bool tryPlace(void *region, const void *air, void *stack, const BlockPos &target
         useItemOn(gameMode.load(), stack, &support, static_cast<std::uint8_t>(s[3]),
                   &hit, interaction, block, true);
         placing = false;
+        aim = Vec3{support.x + 0.5f - 0.5f * s[0], support.y + 0.5f - 0.5f * s[1],
+                   support.z + 0.5f - 0.5f * s[2]};
+        hasAim = true;
         return true;
     }
     return false;
 }
 
-void stop(Vec2 *rot) {
-    if (active && rot && lookDown) rot->pitch = savedPitch;
-    active = false;
+float wrap(float degrees) { return std::remainder(degrees, 360.0f); }
+
+// Steers the view through the game's turn function. Which delta axis and sign
+// work is found by watching whether each angle gets closer to its goal.
+void steer(void *player, const Vec2 *rot, float goalPitch, float goalYaw, bool useYaw) {
+    static int mode, pitchCount, yawCount;
+    static float pitchError, yawError, yawSign = 1.0f;
+    const float maxStep = turnSpeed.load() / 5.0f;
+    auto amountFor = [maxStep](float error) { return std::clamp(error * 0.3f, -maxStep, maxStep); };
+    float values[2]{};
+    const int pitchAxis = mode < 2 ? 1 : 0;
+
+    const float dp = goalPitch - rot->pitch;
+    if (std::fabs(dp) < 2.0f) {
+        pitchCount = 0;
+    } else {
+        if (pitchCount == 0) pitchError = std::fabs(dp);
+        if (++pitchCount > 10) {
+            if (std::fabs(dp) > pitchError - 1.0f) mode = (mode + 1) % 4;
+            pitchCount = 0;
+        }
+        values[pitchAxis] = (mode & 1) ? -amountFor(dp) : amountFor(dp);
+    }
+
+    const float dyaw = wrap(goalYaw - rot->yaw);
+    if (!useYaw || std::fabs(dyaw) < 3.0f) {
+        yawCount = 0;
+    } else {
+        if (yawCount == 0) yawError = std::fabs(dyaw);
+        if (++yawCount > 10) {
+            if (std::fabs(dyaw) > yawError + 1.0f) yawSign = -yawSign;
+            yawCount = 0;
+        }
+        values[1 - pitchAxis] = yawSign * amountFor(dyaw);
+    }
+
+    if (values[0] == 0.0f && values[1] == 0.0f) return;
+    Vec2 delta{values[0], values[1]};
+    applyTurn(player, &delta);
+}
+
+void turnHead(void *player, const Vec2 *rot, const Vec3 &eye, const BlockPos &below) {
+    const int mode = headMode;
+    if (mode == 3) return;
+    if (mode == 1) return steer(player, rot, kLookDownPitch, 0.0f, false);
+    if (mode == 2) return steer(player, rot, kLookDownPitch, backYaw, true);
+    // Normal: the face last clicked, or the spot under the feet before that
+    const Vec3 point = hasAim ? aim : Vec3{below.x + 0.5f, below.y + 0.5f, below.z + 0.5f};
+    const float dx = point.x - eye.x, dy = point.y - eye.y, dz = point.z - eye.z;
+    const float flat = std::sqrt(dx * dx + dz * dz);
+    constexpr float kDegrees = 57.29578f;
+    steer(player, rot, std::atan2(-dy, flat) * kDegrees,
+          std::atan2(-dx, dz) * kDegrees, flat > 0.2f);
 }
 
 void scaffold(void *player) {
@@ -131,26 +192,27 @@ void scaffold(void *player) {
     if (!state || !rot || !dimension) return;
     void *region = field<void *>(dimension, kBlockSource);
     void *stack = getCarried(player);
-    if (!enabled || !gameMode.load() || !region || !stack ||
+    const bool enabled = moduleOn && (!showShortcut || shortcutOn);
+    if (!enabled || !region || !stack ||
         !field<std::uint8_t>(stack, kStackValid) || !field<std::uint8_t>(stack, kStackCount) ||
-        !field<void *>(stack, kStackBlock)) {
-        stop(rot);
+        (!skipCheck && !field<void *>(stack, kStackBlock))) {
+        active = false;
         return;
     }
 
     const Vec3 pos = field<Vec3>(state, 0);
     const int footY = static_cast<int>(std::floor(pos.y - kEyeHeight - 0.2f));
     if (!active) {
-        savedPitch = rot->pitch;
         levelY = footY;
         lastPos = pos;
+        hasAim = false;
+        backYaw = wrap(rot->yaw + 180.0f);
         active = true;
     }
-    if (lookDown) {
-        const float step = turnSpeed;
-        rot->pitch += std::clamp(kLookDownPitch - rot->pitch, -step, step);
-    }
-
+    turnHead(player, rot, pos, BlockPos{static_cast<int>(std::floor(pos.x)), footY,
+                                        static_cast<int>(std::floor(pos.z))});
+    if (!lockY || footY < levelY) levelY = footY; // follow you until locked, or after a drop
+    if (!gameMode.load()) return; // needs one manual placement first
     float dx = pos.x - lastPos.x, dz = pos.z - lastPos.z;
     lastPos = pos;
     const float length = std::sqrt(dx * dx + dz * dz);
@@ -159,14 +221,28 @@ void scaffold(void *player) {
                           lockY ? levelY : footY,
                           static_cast<int>(std::floor(pos.z + dz * reach))};
 
+    static int cooldown;
+    if (cooldown > 0) { --cooldown; return; }
+
     const void *air = getBlock(region, BlockPos{0, 32767, 0});
-    if (getBlock(region, target) != air || tryPlace(region, air, stack, target)) return;
-    // Diagonal gap: fill a side block first, the target follows on the next tick
-    for (const BlockPos side : {BlockPos{target.x - 1, target.y, target.z},
-                                BlockPos{target.x + 1, target.y, target.z},
-                                BlockPos{target.x, target.y, target.z - 1},
-                                BlockPos{target.x, target.y, target.z + 1}}) {
-        if (tryPlace(region, air, stack, side)) return;
+    const int startX = static_cast<int>(std::floor(pos.x));
+    const int startZ = static_cast<int>(std::floor(pos.z));
+    const int steps = std::max(std::abs(target.x - startX), std::abs(target.z - startZ));
+    for (int i = 0; i <= steps; ++i) {
+        const float t = steps ? static_cast<float>(i) / steps : 0.0f;
+        const BlockPos cell{startX + static_cast<int>(std::lround((target.x - startX) * t)),
+                            target.y,
+                            startZ + static_cast<int>(std::lround((target.z - startZ) * t))};
+        if (getBlock(region, cell) != air) continue;
+        bool placed = tryPlace(region, air, stack, cell);
+        // Diagonal gap: fill a side block first
+        for (int side = 0; side < 4 && !placed; ++side) {
+            static constexpr int step[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+            placed = tryPlace(region, air, stack,
+                              {cell.x + step[side][0], cell.y, cell.z + step[side][1]});
+        }
+        if (placed) cooldown = placeDelay;
+        return;
     }
 }
 
@@ -175,13 +251,47 @@ void tickHook(void *player) {
     if (player) scaffold(player);
 }
 
-void onToggle(std::string_view, bool value) { enabled = value; }
+// A square with an "S": grey when off, green when on
+constexpr const char *kIconOff =
+    R"(<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><path fill="#8B8B8B" d="M2 2H62V62H2Z"/><path fill="none" stroke="#FFFFFF" stroke-width="7" d="M44 18H22V32H42V46H20"/></svg>)";
+constexpr const char *kIconOn =
+    R"(<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><path fill="#3C8527" d="M2 2H62V62H2Z"/><path fill="none" stroke="#FFFFFF" stroke-width="7" d="M44 18H22V32H42V46H20"/></svg>)";
+
+void updateButton() {
+    pl::modmenu::unregisterButton("scaffold.Button");
+    shortcutOn = false;
+    if (!moduleOn || !showShortcut) return;
+    pl::modmenu::ButtonBuilder("scaffold.Button", "Scaffold")
+        .moduleId("scaffold")
+        .behavior(pl::modmenu::ButtonBehavior::Toggle)
+        .stylePreset(pl::modmenu::ButtonStylePreset::Accent)
+        .styleColors(0x00000001, 0x00000001, 0x00000001)
+        .svgIcon(kIconOff)
+        .activeSvgIcon(kIconOn)
+        .onEvent([](std::string_view, pl::modmenu::ButtonEvent event, float value) {
+            if (event == pl::modmenu::ButtonEvent::StateChanged) shortcutOn = value > 0.5f;
+        })
+        .registerButton();
+}
+
+// The button is created when the module is switched on in the menu
+void onToggle(std::string_view, bool value) {
+    moduleOn = value;
+    updateButton();
+}
 
 void onConfig(std::string_view, std::string_view key, std::string_view value) {
     const std::string text(value);
     const bool on = text == "true" || text == "1";
-    if (key == "lookDown") lookDown = on;
-    else if (key == "lockY") lockY = on;
+    if (key == "headMode") {
+        static constexpr std::string_view names[] = {"Normal", "Down", "Backward", "None"};
+        if (!text.empty() && text[0] >= '0' && text[0] <= '3') headMode = text[0] - '0';
+        for (int i = 0; i < 4; ++i)
+            if (text == names[i]) headMode = i;
+    } else if (key == "lockY") lockY = on;
+    else if (key == "skipCheck") skipCheck = on;
+    else if (key == "delay") placeDelay = std::clamp(static_cast<int>(std::strtof(text.c_str(), nullptr)), 0, 10);
+    else if (key == "shortcut") { showShortcut = on; updateButton(); }
     else if (key == "turnSpeed") turnSpeed = std::clamp(std::strtof(text.c_str(), nullptr), 10.0f, 180.0f);
     else if (key == "extend") extend = std::clamp(std::strtof(text.c_str(), nullptr), 0.0f, 2.5f);
 }
@@ -193,26 +303,17 @@ public:
     bool load(pl::mod::ModContext &context) { mId = context.id(); return true; }
 
     bool enable(pl::mod::ModContext &) {
-        using pl::modmenu::ConfigType;
-        pl::modmenu::ModuleBuilder builder("scaffold", "[Scaffold]");
-        builder.description("Places blocks under your feet. By Goolamboi[me]")
-            .modId(mId)
-            .defaultEnabled(false)
-            .hideInHudEditor(true)
-            .onToggle(onToggle)
-            .onConfigChanged(onConfig);
-        builder.config("lookDown", "Look Down at Block", ConfigType::Toggle, "true", "", "", "");
-        builder.config("lockY", "Lock Y-Level", ConfigType::Toggle, "false", "", "", "");
-        builder.config("turnSpeed", "Rotation Speed", ConfigType::SliderFloat, "90.0", "10.0", "180.0", "");
-        builder.config("extend", "Extend Distance", ConfigType::SliderFloat, "0.5", "0.0", "2.5", "");
-        if (!builder.registerModule()) log("Menu registration failed");
         mRunning = true;
-        mWorker = std::thread([this] { install(); });
+        mWorker = std::thread([this] {
+            const std::string status = install();
+            if (mRunning) registerMenu(status);
+        });
         return true;
     }
 
     bool disable(pl::mod::ModContext &) {
-        enabled = false;
+        moduleOn = false;
+        pl::modmenu::unregisterButton("scaffold.Button");
         mRunning = false;
         if (mWorker.joinable()) mWorker.join();
         mTick.reset();
@@ -236,24 +337,50 @@ private:
         return handle.installed();
     }
 
-    void install() {
+    void registerMenu(const std::string &status) {
+        using pl::modmenu::ConfigType;
+        const std::string title = "[Scaffold] 1.7 " + status;
+        pl::modmenu::ModuleBuilder builder("scaffold", title.c_str());
+        builder.description("Places blocks under your feet. By Goolamboi[me]")
+            .modId(mId)
+            .defaultEnabled(false)
+            .hideInHudEditor(true)
+            .onToggle(onToggle)
+            .onConfigChanged(onConfig);
+        builder.config("headMode", "Head Mode", ConfigType::Radio, "0",
+                       "Normal,Down,Backward,None", "", "");
+        builder.config("shortcut", "Shortcut Button", ConfigType::Toggle, "true", "", "", "");
+        builder.config("delay", "Placement Delay (ticks)", ConfigType::SliderInt, "0", "0", "10", "");
+        builder.config("lockY", "Lock Y-Level", ConfigType::Toggle, "false", "", "", "");
+        builder.config("skipCheck", "Skip Block Check (test)", ConfigType::Toggle, "false", "", "", "");
+        builder.config("turnSpeed", "Rotation Speed", ConfigType::SliderFloat, "90.0", "10.0", "180.0", "");
+        builder.config("extend", "Extend Distance", ConfigType::SliderFloat, "0.5", "0.0", "2.5", "");
+        if (!builder.registerModule()) log("Menu registration failed");
+    }
+
+    std::string install() {
         while (mRunning && !scan::gameLoaded())
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        if (!mRunning) return;
+        if (!mRunning) return "";
 
-        void *tick = scan::find(sig::NormalTick);
-        void *gameUse = scan::find(sig::GameModeUseItemOn);
-        void *survivalUse = scan::find(sig::SurvivalModeUseItemOn);
-        getCarried = reinterpret_cast<CarriedFn>(scan::find(sig::PlayerGetCarriedItem));
-        getBlock = reinterpret_cast<GetBlockFn>(scan::find(sig::BlockSourceGetBlock));
-        if (!tick || !gameUse || !survivalUse || !getCarried || !getBlock) {
-            log("Inactive: a signature did not match exactly once");
-            return;
-        }
+        std::string missing;
+        auto find = [&missing](const char *pattern, const char *name) {
+            void *address = scan::find(pattern);
+            if (!address) missing += std::string(" ") + name;
+            return address;
+        };
+        void *tick = find(sig::NormalTick, "tick");
+        void *gameUse = find(sig::GameModeUseItemOn, "use");
+        void *survivalUse = find(sig::SurvivalModeUseItemOn, "survivalUse");
+        getCarried = reinterpret_cast<CarriedFn>(find(sig::PlayerGetCarriedItem, "item"));
+        getBlock = reinterpret_cast<GetBlockFn>(find(sig::BlockSourceGetBlock, "block"));
+        applyTurn = reinterpret_cast<TurnFn>(find(sig::LocalPlayerApplyTurnDelta, "turn"));
+        if (!missing.empty()) return "MISSING:" + missing;
         if (!attach(mGameUse, gameUse, &gameUseHook, &gameUseOriginal) ||
             !attach(mSurvivalUse, survivalUse, &survivalUseHook, &survivalUseOriginal) ||
             !attach(mTick, tick, &tickHook, &tickOriginal))
-            log("A hook failed to install");
+            return "HOOK FAILED";
+        return "OK";
     }
 
     std::string mId;
