@@ -36,28 +36,18 @@ using GetBlockFn = const void *(*)(void *, const BlockPos &);
 using UseItemOnFn = std::uint32_t (*)(void *, void *, const BlockPos *, std::uint8_t,
                                       const Vec3 *, std::uint32_t, const void *, bool);
 
+TickFn tickOriginal;
 using CameraFn = void (*)(void *, void *, void *);
 using SetHeadFn = void (*)(void *, float, float);
 CameraFn cameraOriginal;
 SetHeadFn setHead;
-
-// Head pose chosen on tick, applied after the camera has updated the player
-bool poseActive, poseHasYaw;
-float posePitch, poseYaw;
-
-TickFn tickOriginal;
+bool posing;
 UseItemOnFn gameUseOriginal, survivalUseOriginal;
 CarriedFn getCarried;
 GetBlockFn getBlock;
 
 // Settings from the mod menu
-std::atomic<bool> lockY{false}, skipCheck{false};
-std::atomic<bool> moduleOn{false}, showShortcut{true}, paused{false};
-std::atomic<int> placeDelay{0};
-// 0 Normal (at the block), 1 Down, 2 Backward, 3 None
-std::atomic<int> headMode{0};
-int lookTicks;                 // keeps the head on the block briefly after placing
-
+std::atomic<bool> enabled{false}, lookDown{true}, lockY{false};
 std::atomic<float> turnSpeed{90.0f}, extend{0.5f};
 
 // Learned from the player's first manual block placement
@@ -70,8 +60,7 @@ bool hitIsRelative;
 // Game thread only
 bool active, placing;
 int levelY;
-Vec3 lastPos, aim;
-bool hasAim;
+Vec3 lastPos;
 
 template <class T> T &field(const void *obj, std::size_t offset) {
     return *reinterpret_cast<T *>(reinterpret_cast<std::uintptr_t>(obj) + offset);
@@ -125,72 +114,20 @@ bool tryPlace(void *region, const void *air, void *stack, const BlockPos &target
         useItemOn(gameMode.load(), stack, &support, static_cast<std::uint8_t>(s[3]),
                   &hit, interaction, block, true);
         placing = false;
-        aim = Vec3{support.x + 0.5f - 0.5f * s[0], support.y + 0.5f - 0.5f * s[1],
-                   support.z + 0.5f - 0.5f * s[2]};
-        hasAim = true;
-        lookTicks = 15;
         return true;
     }
     return false;
 }
 
-float wrap(float degrees) { return std::remainder(degrees, 360.0f); }
-
-// Chooses where the head should point. The camera is never turned.
-void turnHead(const Vec2 *rot, const Vec3 &eye, const BlockPos &below) {
-    const int mode = headMode;
-    poseActive = mode != 3 && lookTicks > 0;
-    poseHasYaw = mode == 0 || mode == 2;
-    posePitch = kLookDownPitch;
-    if (mode == 2) poseYaw = wrap(rot->yaw + 180.0f);
-    if (mode != 0) return;
-    const Vec3 point = hasAim ? aim : Vec3{below.x + 0.5f, below.y + 0.5f, below.z + 0.5f};
-    const float dx = point.x - eye.x, dy = point.y - eye.y, dz = point.z - eye.z;
-    const float flat = std::sqrt(dx * dx + dz * dz);
-    constexpr float kDegrees = 57.29578f;
-    posePitch = std::atan2(-dy, flat) * kDegrees;
-    poseYaw = std::atan2(-dx, dz) * kDegrees;
-    poseHasYaw = flat > 0.2f;
-}
-
-// The game copies the camera angle onto the player here, so change the head afterwards.
-// The head glides toward its goal, and glides back to the camera when done.
-void cameraHook(void *self, void *context, void *player) {
-    cameraOriginal(self, context, player);
-    if (!player || player != localPlayer.load()) return;
-    auto *rot = field<Vec2 *>(player, kRotation);
-    if (!rot) return;
-
-    static bool posing;
-    static float pitch, yaw;
-    static std::chrono::steady_clock::time_point last;
-    const auto now = std::chrono::steady_clock::now();
-    const float seconds = std::min(std::chrono::duration<float>(now - last).count(), 0.05f);
-    last = now;
-    if (!posing) {
-        if (!poseActive) return;
-        pitch = rot->pitch;
-        yaw = rot->yaw;
-        posing = true;
-    }
-    const float goalPitch = poseActive ? posePitch : rot->pitch;
-    const float goalYaw = poseActive && poseHasYaw ? poseYaw : rot->yaw;
-    const float blend = 1.0f - std::exp(-seconds * turnSpeed.load() / 9.0f);
-    pitch += (goalPitch - pitch) * blend;
-    yaw = wrap(yaw + wrap(goalYaw - yaw) * blend);
-    if (!poseActive && std::fabs(goalPitch - pitch) < 1.0f && std::fabs(wrap(goalYaw - yaw)) < 1.0f) {
-        posing = false;
-        setHead(player, rot->yaw, rot->yaw);
-        return;
-    }
-    rot->pitch = pitch;
-    setHead(player, yaw, yaw);
+void stop(Vec2 *rot) {
+    (void)rot;
+    posing = false;
+    active = false;
 }
 
 void scaffold(void *player) {
     if (localPlayer.exchange(player) != player) { // new world or respawn
         gameMode = nullptr;
-        poseActive = false;
         active = false;
     }
     auto *state = field<void *>(player, kStateVector);
@@ -199,13 +136,10 @@ void scaffold(void *player) {
     if (!state || !rot || !dimension) return;
     void *region = field<void *>(dimension, kBlockSource);
     void *stack = getCarried(player);
-    const bool enabled = moduleOn && !paused;
-    if (lookTicks > 0) --lookTicks;
-    if (!enabled || !region || !stack ||
+    if (!enabled || !gameMode.load() || !region || !stack ||
         !field<std::uint8_t>(stack, kStackValid) || !field<std::uint8_t>(stack, kStackCount) ||
-        (!skipCheck && !field<void *>(stack, kStackBlock))) {
-        active = false;
-        poseActive = false;
+        !field<void *>(stack, kStackBlock)) {
+        stop(rot);
         return;
     }
 
@@ -214,13 +148,10 @@ void scaffold(void *player) {
     if (!active) {
         levelY = footY;
         lastPos = pos;
-        hasAim = false;
         active = true;
     }
-    turnHead(rot, pos, BlockPos{static_cast<int>(std::floor(pos.x)), footY,
-                                        static_cast<int>(std::floor(pos.z))});
-    if (!lockY || footY < levelY) levelY = footY; // follow you until locked, or after a drop
-    if (!gameMode.load()) return; // needs one manual placement first
+    posing = lookDown; // applied by cameraHook, so the camera stays free
+
     float dx = pos.x - lastPos.x, dz = pos.z - lastPos.z;
     lastPos = pos;
     const float length = std::sqrt(dx * dx + dz * dz);
@@ -229,29 +160,34 @@ void scaffold(void *player) {
                           lockY ? levelY : footY,
                           static_cast<int>(std::floor(pos.z + dz * reach))};
 
-    static int cooldown;
-    if (cooldown > 0) { --cooldown; return; }
-
     const void *air = getBlock(region, BlockPos{0, 32767, 0});
-    const int startX = static_cast<int>(std::floor(pos.x));
-    const int startZ = static_cast<int>(std::floor(pos.z));
-    const int steps = std::max(std::abs(target.x - startX), std::abs(target.z - startZ));
-    for (int i = 0; i <= steps; ++i) {
-        const float t = steps ? static_cast<float>(i) / steps : 0.0f;
-        const BlockPos cell{startX + static_cast<int>(std::lround((target.x - startX) * t)),
-                            target.y,
-                            startZ + static_cast<int>(std::lround((target.z - startZ) * t))};
-        if (getBlock(region, cell) != air) continue;
-        bool placed = tryPlace(region, air, stack, cell);
-        // Diagonal gap: fill a side block first
-        for (int side = 0; side < 4 && !placed; ++side) {
-            static constexpr int step[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
-            placed = tryPlace(region, air, stack,
-                              {cell.x + step[side][0], cell.y, cell.z + step[side][1]});
-        }
-        if (placed) cooldown = placeDelay;
-        return;
+    if (getBlock(region, target) != air || tryPlace(region, air, stack, target)) return;
+    // Diagonal gap: fill a side block first, the target follows on the next tick
+    for (const BlockPos side : {BlockPos{target.x - 1, target.y, target.z},
+                                BlockPos{target.x + 1, target.y, target.z},
+                                BlockPos{target.x, target.y, target.z - 1},
+                                BlockPos{target.x, target.y, target.z + 1}}) {
+        if (tryPlace(region, air, stack, side)) return;
     }
+}
+
+// Runs after the game copies the camera angle to the player: tilt only the head
+void cameraHook(void *self, void *context, void *player) {
+    cameraOriginal(self, context, player);
+    if (!player || player != localPlayer.load()) return;
+    auto *rot = field<Vec2 *>(player, kRotation);
+    if (!rot) return;
+    static float pitch;
+    static bool wasPosing;
+    if (!posing && !wasPosing) return;
+    if (!wasPosing) pitch = rot->pitch;
+    const float goal = posing ? kLookDownPitch : rot->pitch;
+    const float blend = std::clamp(turnSpeed.load() / 900.0f, 0.01f, 0.25f);
+    pitch += (goal - pitch) * blend; // glide instead of snapping
+    wasPosing = posing || std::fabs(goal - pitch) > 1.0f;
+    if (!wasPosing) return;
+    rot->pitch = pitch;
+    setHead(player, rot->yaw, rot->yaw);
 }
 
 void tickHook(void *player) {
@@ -259,46 +195,13 @@ void tickHook(void *player) {
     if (player) scaffold(player);
 }
 
-// A square with an "S": grey when off, green when on
-constexpr const char *kIconOff =
-    R"(<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><path fill="#8B8B8B" d="M2 2H62V62H2Z"/><path fill="none" stroke="#FFFFFF" stroke-width="7" d="M44 18H22V32H42V46H20"/></svg>)";
-constexpr const char *kIconOn =
-    R"(<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><path fill="#3C8527" d="M2 2H62V62H2Z"/><path fill="none" stroke="#FFFFFF" stroke-width="7" d="M44 18H22V32H42V46H20"/></svg>)";
-
-void updateButton() {
-    pl::modmenu::unregisterButton("scaffold.Button");
-    paused = false;
-    if (!moduleOn || !showShortcut) return;
-    pl::modmenu::ButtonBuilder("scaffold.Button", "Scaffold")
-        .moduleId("scaffold")
-        .behavior(pl::modmenu::ButtonBehavior::Toggle)
-        .stylePreset(pl::modmenu::ButtonStylePreset::Accent)
-        .styleColors(0x00000001, 0x00000001, 0x00000001)
-        .svgIcon(kIconOn)
-        .activeSvgIcon(kIconOff)
-        .onEvent([](std::string_view, pl::modmenu::ButtonEvent event, float value) {
-            if (event == pl::modmenu::ButtonEvent::StateChanged) paused = value > 0.5f;
-        })
-        .registerButton();
-}
-
-// The button is created when the module is switched on in the menu
-void onToggle(std::string_view, bool value) {
-    if (moduleOn.exchange(value) != value) updateButton();
-}
+void onToggle(std::string_view, bool value) { enabled = value; }
 
 void onConfig(std::string_view, std::string_view key, std::string_view value) {
     const std::string text(value);
     const bool on = text == "true" || text == "1";
-    if (key == "headMode") {
-        static constexpr std::string_view names[] = {"Normal", "Down", "Backward", "None"};
-        if (!text.empty() && text[0] >= '0' && text[0] <= '3') headMode = text[0] - '0';
-        for (int i = 0; i < 4; ++i)
-            if (text == names[i]) headMode = i;
-    } else if (key == "lockY") lockY = on;
-    else if (key == "skipCheck") skipCheck = on;
-    else if (key == "delay") placeDelay = std::clamp(static_cast<int>(std::strtof(text.c_str(), nullptr)), 0, 10);
-    else if (key == "shortcut") { if (showShortcut.exchange(on) != on) updateButton(); }
+    if (key == "lookDown") lookDown = on;
+    else if (key == "lockY") lockY = on;
     else if (key == "turnSpeed") turnSpeed = std::clamp(std::strtof(text.c_str(), nullptr), 10.0f, 180.0f);
     else if (key == "extend") extend = std::clamp(std::strtof(text.c_str(), nullptr), 0.0f, 2.5f);
 }
@@ -310,17 +213,26 @@ public:
     bool load(pl::mod::ModContext &context) { mId = context.id(); return true; }
 
     bool enable(pl::mod::ModContext &) {
+        using pl::modmenu::ConfigType;
+        pl::modmenu::ModuleBuilder builder("scaffold", "[Scaffold] 2.2");
+        builder.description("Places blocks under your feet. By Goolamboi[me]")
+            .modId(mId)
+            .defaultEnabled(false)
+            .hideInHudEditor(true)
+            .onToggle(onToggle)
+            .onConfigChanged(onConfig);
+        builder.config("lookDown", "Look Down at Block", ConfigType::Toggle, "true", "", "", "");
+        builder.config("lockY", "Lock Y-Level", ConfigType::Toggle, "false", "", "", "");
+        builder.config("turnSpeed", "Rotation Speed", ConfigType::SliderFloat, "90.0", "10.0", "180.0", "");
+        builder.config("extend", "Extend Distance", ConfigType::SliderFloat, "0.5", "0.0", "2.5", "");
+        if (!builder.registerModule()) log("Menu registration failed");
         mRunning = true;
-        mWorker = std::thread([this] {
-            const std::string status = install();
-            if (mRunning) registerMenu(status);
-        });
+        mWorker = std::thread([this] { install(); });
         return true;
     }
 
     bool disable(pl::mod::ModContext &) {
-        moduleOn = false;
-        pl::modmenu::unregisterButton("scaffold.Button");
+        enabled = false;
         mRunning = false;
         if (mWorker.joinable()) mWorker.join();
         mTick.reset();
@@ -345,55 +257,28 @@ private:
         return handle.installed();
     }
 
-    void registerMenu(const std::string &status) {
-        using pl::modmenu::ConfigType;
-        const std::string title = "[Scaffold] 2.1 " + status;
-        pl::modmenu::ModuleBuilder builder("scaffold", title.c_str());
-        builder.description("Places blocks under your feet. By Goolamboi[me]")
-            .modId(mId)
-            .defaultEnabled(false)
-            .hideInHudEditor(true)
-            .onToggle(onToggle)
-            .onConfigChanged(onConfig);
-        builder.config("headMode", "Head Mode", ConfigType::Radio, "0",
-                       "Normal,Down,Backward,None", "", "");
-        builder.config("shortcut", "Shortcut Button", ConfigType::Toggle, "true", "", "", "");
-        builder.config("delay", "Placement Delay (ticks)", ConfigType::SliderInt, "0", "0", "10", "");
-        builder.config("lockY", "Lock Y-Level", ConfigType::Toggle, "false", "", "", "");
-        builder.config("skipCheck", "Skip Block Check (test)", ConfigType::Toggle, "false", "", "", "");
-        builder.config("turnSpeed", "Rotation Speed", ConfigType::SliderFloat, "90.0", "10.0", "180.0", "");
-        builder.config("extend", "Extend Distance", ConfigType::SliderFloat, "0.5", "0.0", "2.5", "");
-        if (!builder.registerModule()) log("Menu registration failed");
-    }
-
-    std::string install() {
+    void install() {
         while (mRunning && !scan::gameLoaded())
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        if (!mRunning) return "";
+        if (!mRunning) return;
 
-        std::string missing;
-        auto find = [&missing](const char *pattern, const char *name) {
-            void *address = scan::find(pattern);
-            if (!address) missing += std::string(" ") + name;
-            return address;
-        };
-        void *tick = find(sig::NormalTick, "tick");
-        void *gameUse = find(sig::GameModeUseItemOn, "use");
-        void *survivalUse = find(sig::SurvivalModeUseItemOn, "survivalUse");
-        getCarried = reinterpret_cast<CarriedFn>(find(sig::PlayerGetCarriedItem, "item"));
-        getBlock = reinterpret_cast<GetBlockFn>(find(sig::BlockSourceGetBlock, "block"));
-        void *camera = find(sig::UpdatePlayerFromCamera, "camera");
-        setHead = reinterpret_cast<SetHeadFn>(find(sig::ActorSetHeadRotation, "head"));
-        // "camera" and "head" are optional
-        const bool placingMissing = !tick || !gameUse || !survivalUse || !getCarried || !getBlock;
-        if (placingMissing) return "MISSING:" + missing;
+        void *tick = scan::find(sig::NormalTick);
+        void *gameUse = scan::find(sig::GameModeUseItemOn);
+        void *survivalUse = scan::find(sig::SurvivalModeUseItemOn);
+        getCarried = reinterpret_cast<CarriedFn>(scan::find(sig::PlayerGetCarriedItem));
+        getBlock = reinterpret_cast<GetBlockFn>(scan::find(sig::BlockSourceGetBlock));
+        if (!tick || !gameUse || !survivalUse || !getCarried || !getBlock) {
+            log("Inactive: a signature did not match exactly once");
+            return;
+        }
         if (!attach(mGameUse, gameUse, &gameUseHook, &gameUseOriginal) ||
             !attach(mSurvivalUse, survivalUse, &survivalUseHook, &survivalUseOriginal) ||
             !attach(mTick, tick, &tickHook, &tickOriginal))
-            return "HOOK FAILED";
-        if (!camera || !setHead || !attach(mCamera, camera, &cameraHook, &cameraOriginal))
-            return "OK (no head)";
-        return "OK";
+            log("A hook failed to install");
+        // Head rotation is separate: if it fails, placing still works
+        void *camera = scan::find(sig::UpdatePlayerFromCamera);
+        setHead = reinterpret_cast<SetHeadFn>(scan::find(sig::ActorSetHeadRotation));
+        if (camera && setHead) attach(mCamera, camera, &cameraHook, &cameraOriginal);
     }
 
     std::string mId;
