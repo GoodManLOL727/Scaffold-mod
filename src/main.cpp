@@ -56,13 +56,8 @@ std::atomic<bool> moduleOn{false}, showShortcut{true}, paused{false};
 std::atomic<int> placeDelay{0};
 // 0 Normal (at the block), 1 Down, 2 Backward, 3 None
 std::atomic<int> headMode{0};
-std::atomic<bool> swingOn{true}, rapidSwitch{false};
-
-using SwingFn = bool (*)(void *, std::uint8_t);
-SwingFn swing;
 int lookTicks;                 // keeps the head on the block briefly after placing
-int *selectedSlot;             // set only while a rapid switch placement is wanted
-int switchTo;
+
 std::atomic<float> turnSpeed{90.0f}, extend{0.5f};
 
 // Learned from the player's first manual block placement
@@ -127,11 +122,8 @@ bool tryPlace(void *region, const void *air, void *stack, const BlockPos &target
             hit.x += support.x; hit.y += support.y; hit.z += support.z;
         }
         placing = true;
-        const int previous = selectedSlot ? *selectedSlot : 0;
-        if (selectedSlot) *selectedSlot = switchTo;
         useItemOn(gameMode.load(), stack, &support, static_cast<std::uint8_t>(s[3]),
                   &hit, interaction, block, true);
-        if (selectedSlot) *selectedSlot = previous;
         placing = false;
         aim = Vec3{support.x + 0.5f - 0.5f * s[0], support.y + 0.5f - 0.5f * s[1],
                    support.z + 0.5f - 0.5f * s[2]};
@@ -195,34 +187,6 @@ void cameraHook(void *self, void *context, void *player) {
     setHead(player, yaw, yaw);
 }
 
-bool isBlock(const void *stack) {
-    return stack && field<std::uint8_t>(stack, kStackValid) &&
-           field<std::uint8_t>(stack, kStackCount) && field<void *>(stack, kStackBlock);
-}
-
-// Returns the first block in the hotbar and remembers its slot. The selected-slot
-// offset (0x10) is a guess, so it is used only if it points at the held item.
-void *hotbarBlock(void *player, const void *held) {
-    void *proxy = field<void *>(player, 0x5A8);
-    if (!proxy) return nullptr;
-    void *inventory = field<void *>(proxy, 0xB8);
-    if (!inventory) return nullptr;
-    const auto begin = field<std::uintptr_t>(inventory, 0x140);
-    const auto end = field<std::uintptr_t>(inventory, 0x148);
-    int *selected = &field<int>(proxy, 0x10);
-    if (!begin || end < begin + 9 * 0x98 || *selected < 0 || *selected > 8 ||
-        reinterpret_cast<std::uintptr_t>(held) != begin + *selected * 0x98)
-        return nullptr;
-    for (int slot = 0; slot < 9; ++slot) {
-        void *stack = reinterpret_cast<void *>(begin + slot * 0x98);
-        if (!isBlock(stack)) continue;
-        selectedSlot = selected;
-        switchTo = slot;
-        return stack;
-    }
-    return nullptr;
-}
-
 void scaffold(void *player) {
     if (localPlayer.exchange(player) != player) { // new world or respawn
         gameMode = nullptr;
@@ -236,11 +200,7 @@ void scaffold(void *player) {
     void *region = field<void *>(dimension, kBlockSource);
     void *stack = getCarried(player);
     const bool enabled = moduleOn && !paused;
-    selectedSlot = nullptr;
     if (lookTicks > 0) --lookTicks;
-    // Holding something that is not a block: borrow one from the hotbar
-    if (enabled && rapidSwitch && stack && !isBlock(stack))
-        stack = hotbarBlock(player, stack);
     if (!enabled || !region || !stack ||
         !field<std::uint8_t>(stack, kStackValid) || !field<std::uint8_t>(stack, kStackCount) ||
         (!skipCheck && !field<void *>(stack, kStackBlock))) {
@@ -289,10 +249,7 @@ void scaffold(void *player) {
             placed = tryPlace(region, air, stack,
                               {cell.x + step[side][0], cell.y, cell.z + step[side][1]});
         }
-        if (placed) {
-            cooldown = placeDelay;
-            if (swingOn && swing) swing(player, 1); // 1 = building
-        }
+        if (placed) cooldown = placeDelay;
         return;
     }
 }
@@ -338,9 +295,7 @@ void onConfig(std::string_view, std::string_view key, std::string_view value) {
         if (!text.empty() && text[0] >= '0' && text[0] <= '3') headMode = text[0] - '0';
         for (int i = 0; i < 4; ++i)
             if (text == names[i]) headMode = i;
-    } else if (key == "swing") swingOn = on;
-    else if (key == "rapid") rapidSwitch = on;
-    else if (key == "lockY") lockY = on;
+    } else if (key == "lockY") lockY = on;
     else if (key == "skipCheck") skipCheck = on;
     else if (key == "delay") placeDelay = std::clamp(static_cast<int>(std::strtof(text.c_str(), nullptr)), 0, 10);
     else if (key == "shortcut") { if (showShortcut.exchange(on) != on) updateButton(); }
@@ -392,7 +347,7 @@ private:
 
     void registerMenu(const std::string &status) {
         using pl::modmenu::ConfigType;
-        const std::string title = "[Scaffold] 2.0 " + status;
+        const std::string title = "[Scaffold] 2.1 " + status;
         pl::modmenu::ModuleBuilder builder("scaffold", title.c_str());
         builder.description("Places blocks under your feet. By Goolamboi[me]")
             .modId(mId)
@@ -404,8 +359,6 @@ private:
                        "Normal,Down,Backward,None", "", "");
         builder.config("shortcut", "Shortcut Button", ConfigType::Toggle, "true", "", "", "");
         builder.config("delay", "Placement Delay (ticks)", ConfigType::SliderInt, "0", "0", "10", "");
-        builder.config("swing", "Swing", ConfigType::Toggle, "true", "", "", "");
-        builder.config("rapid", "Rapid Switch", ConfigType::Toggle, "false", "", "", "");
         builder.config("lockY", "Lock Y-Level", ConfigType::Toggle, "false", "", "", "");
         builder.config("skipCheck", "Skip Block Check (test)", ConfigType::Toggle, "false", "", "", "");
         builder.config("turnSpeed", "Rotation Speed", ConfigType::SliderFloat, "90.0", "10.0", "180.0", "");
@@ -431,8 +384,7 @@ private:
         getBlock = reinterpret_cast<GetBlockFn>(find(sig::BlockSourceGetBlock, "block"));
         void *camera = find(sig::UpdatePlayerFromCamera, "camera");
         setHead = reinterpret_cast<SetHeadFn>(find(sig::ActorSetHeadRotation, "head"));
-        swing = reinterpret_cast<SwingFn>(find(sig::LocalPlayerSwing, "swing"));
-        // "camera", "head" and "swing" are optional
+        // "camera" and "head" are optional
         const bool placingMissing = !tick || !gameUse || !survivalUse || !getCarried || !getBlock;
         if (placingMissing) return "MISSING:" + missing;
         if (!attach(mGameUse, gameUse, &gameUseHook, &gameUseOriginal) ||
