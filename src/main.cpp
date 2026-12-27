@@ -42,6 +42,8 @@ using SetHeadFn = void (*)(void *, float, float);
 CameraFn cameraOriginal;
 SetHeadFn setHead;
 bool posing;
+int lookTicks;                       // head stays down briefly after a drop is seen
+std::atomic<int> dropDepth{4};       // air blocks needed below before placing
 UseItemOnFn gameUseOriginal, survivalUseOriginal;
 CarriedFn getCarried;
 GetBlockFn getBlock;
@@ -150,7 +152,8 @@ void scaffold(void *player) {
         lastPos = pos;
         active = true;
     }
-    posing = lookDown; // applied by cameraHook, so the camera stays free
+    if (lookTicks > 0) --lookTicks;
+    posing = lookDown && lookTicks > 0;
 
     float dx = pos.x - lastPos.x, dz = pos.z - lastPos.z;
     lastPos = pos;
@@ -161,7 +164,12 @@ void scaffold(void *player) {
                           static_cast<int>(std::floor(pos.z + dz * reach))};
 
     const void *air = getBlock(region, BlockPos{0, 32767, 0});
-    if (getBlock(region, target) != air || tryPlace(region, air, stack, target)) return;
+    if (getBlock(region, target) != air) return; // solid ground: do nothing
+    // Only build over a void or a real drop, not over ground just below a jump
+    for (int depth = 1; depth <= dropDepth; ++depth)
+        if (getBlock(region, {target.x, target.y - depth, target.z}) != air) return;
+    lookTicks = 20;
+    if (tryPlace(region, air, stack, target)) return;
     // Diagonal gap: fill a side block first, the target follows on the next tick
     for (const BlockPos side : {BlockPos{target.x - 1, target.y, target.z},
                                 BlockPos{target.x + 1, target.y, target.z},
@@ -179,11 +187,17 @@ void cameraHook(void *self, void *context, void *player) {
     if (!rot) return;
     static float pitch;
     static bool wasPosing;
+    static std::chrono::steady_clock::time_point last;
+    const auto now = std::chrono::steady_clock::now();
+    const float seconds = std::min(std::chrono::duration<float>(now - last).count(), 0.05f);
+    last = now;
     if (!posing && !wasPosing) return;
     if (!wasPosing) pitch = rot->pitch;
     const float goal = posing ? kLookDownPitch : rot->pitch;
-    const float blend = std::clamp(turnSpeed.load() / 900.0f, 0.01f, 0.25f);
-    pitch += (goal - pitch) * blend; // glide instead of snapping
+    const float difference = goal - pitch;
+    // Rotation Speed 90 = about 180 degrees per second, slower near the end
+    const float limit = turnSpeed.load() * 2.0f * seconds;
+    pitch += std::clamp(difference * std::min(seconds * 8.0f, 1.0f), -limit, limit);
     wasPosing = posing || std::fabs(goal - pitch) > 1.0f;
     if (!wasPosing) return;
     rot->pitch = pitch;
@@ -202,6 +216,7 @@ void onConfig(std::string_view, std::string_view key, std::string_view value) {
     const bool on = text == "true" || text == "1";
     if (key == "lookDown") lookDown = on;
     else if (key == "lockY") lockY = on;
+    else if (key == "drop") dropDepth = std::clamp(static_cast<int>(std::strtof(text.c_str(), nullptr)), 1, 10);
     else if (key == "turnSpeed") turnSpeed = std::clamp(std::strtof(text.c_str(), nullptr), 10.0f, 180.0f);
     else if (key == "extend") extend = std::clamp(std::strtof(text.c_str(), nullptr), 0.0f, 2.5f);
 }
@@ -214,7 +229,7 @@ public:
 
     bool enable(pl::mod::ModContext &) {
         using pl::modmenu::ConfigType;
-        pl::modmenu::ModuleBuilder builder("scaffold", "[Scaffold] 2.2");
+        pl::modmenu::ModuleBuilder builder("scaffold", "[Scaffold] 2.3");
         builder.description("Places blocks under your feet. By Goolamboi[me]")
             .modId(mId)
             .defaultEnabled(false)
@@ -222,6 +237,7 @@ public:
             .onToggle(onToggle)
             .onConfigChanged(onConfig);
         builder.config("lookDown", "Look Down at Block", ConfigType::Toggle, "true", "", "", "");
+        builder.config("drop", "Void Detect Depth", ConfigType::SliderInt, "4", "1", "10", "");
         builder.config("lockY", "Lock Y-Level", ConfigType::Toggle, "false", "", "", "");
         builder.config("turnSpeed", "Rotation Speed", ConfigType::SliderFloat, "90.0", "10.0", "180.0", "");
         builder.config("extend", "Extend Distance", ConfigType::SliderFloat, "0.5", "0.0", "2.5", "");
