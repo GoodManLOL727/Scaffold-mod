@@ -36,8 +36,14 @@ using GetBlockFn = const void *(*)(void *, const BlockPos &);
 using UseItemOnFn = std::uint32_t (*)(void *, void *, const BlockPos *, std::uint8_t,
                                       const Vec3 *, std::uint32_t, const void *, bool);
 
-using TurnFn = void (*)(void *, Vec2 *);
-TurnFn applyTurn;
+using CameraFn = void (*)(void *, void *, void *);
+using SetHeadFn = void (*)(void *, float, float);
+CameraFn cameraOriginal;
+SetHeadFn setHead;
+
+// Head pose chosen on tick, applied after the camera has updated the player
+bool poseActive, poseHasYaw;
+float posePitch, poseYaw;
 
 TickFn tickOriginal;
 UseItemOnFn gameUseOriginal, survivalUseOriginal;
@@ -46,7 +52,7 @@ GetBlockFn getBlock;
 
 // Settings from the mod menu
 std::atomic<bool> lockY{false}, skipCheck{false};
-std::atomic<bool> moduleOn{false}, showShortcut{true}, shortcutOn{false};
+std::atomic<bool> moduleOn{false}, showShortcut{true}, paused{false};
 std::atomic<int> placeDelay{0};
 // 0 Normal (at the block), 1 Down, 2 Backward, 3 None
 std::atomic<int> headMode{0};
@@ -64,7 +70,6 @@ bool active, placing;
 int levelY;
 Vec3 lastPos, aim;
 bool hasAim;
-float backYaw;
 
 template <class T> T &field(const void *obj, std::size_t offset) {
     return *reinterpret_cast<T *>(reinterpret_cast<std::uintptr_t>(obj) + offset);
@@ -128,62 +133,35 @@ bool tryPlace(void *region, const void *air, void *stack, const BlockPos &target
 
 float wrap(float degrees) { return std::remainder(degrees, 360.0f); }
 
-// Steers the view through the game's turn function. Which delta axis and sign
-// work is found by watching whether each angle gets closer to its goal.
-void steer(void *player, const Vec2 *rot, float goalPitch, float goalYaw, bool useYaw) {
-    static int mode, pitchCount, yawCount;
-    static float pitchError, yawError, yawSign = 1.0f;
-    const float maxStep = turnSpeed.load() / 5.0f;
-    auto amountFor = [maxStep](float error) { return std::clamp(error * 0.3f, -maxStep, maxStep); };
-    float values[2]{};
-    const int pitchAxis = mode < 2 ? 1 : 0;
-
-    const float dp = goalPitch - rot->pitch;
-    if (std::fabs(dp) < 2.0f) {
-        pitchCount = 0;
-    } else {
-        if (pitchCount == 0) pitchError = std::fabs(dp);
-        if (++pitchCount > 10) {
-            if (std::fabs(dp) > pitchError - 1.0f) mode = (mode + 1) % 4;
-            pitchCount = 0;
-        }
-        values[pitchAxis] = (mode & 1) ? -amountFor(dp) : amountFor(dp);
-    }
-
-    const float dyaw = wrap(goalYaw - rot->yaw);
-    if (!useYaw || std::fabs(dyaw) < 3.0f) {
-        yawCount = 0;
-    } else {
-        if (yawCount == 0) yawError = std::fabs(dyaw);
-        if (++yawCount > 10) {
-            if (std::fabs(dyaw) > yawError + 1.0f) yawSign = -yawSign;
-            yawCount = 0;
-        }
-        values[1 - pitchAxis] = yawSign * amountFor(dyaw);
-    }
-
-    if (values[0] == 0.0f && values[1] == 0.0f) return;
-    Vec2 delta{values[0], values[1]};
-    applyTurn(player, &delta);
-}
-
-void turnHead(void *player, const Vec2 *rot, const Vec3 &eye, const BlockPos &below) {
+// Chooses where the head should point. The camera is never turned.
+void turnHead(const Vec2 *rot, const Vec3 &eye, const BlockPos &below) {
     const int mode = headMode;
-    if (mode == 3) return;
-    if (mode == 1) return steer(player, rot, kLookDownPitch, 0.0f, false);
-    if (mode == 2) return steer(player, rot, kLookDownPitch, backYaw, true);
-    // Normal: the face last clicked, or the spot under the feet before that
+    poseActive = mode != 3;
+    poseHasYaw = mode == 0 || mode == 2;
+    posePitch = kLookDownPitch;
+    if (mode == 2) poseYaw = wrap(rot->yaw + 180.0f);
+    if (mode != 0) return;
     const Vec3 point = hasAim ? aim : Vec3{below.x + 0.5f, below.y + 0.5f, below.z + 0.5f};
     const float dx = point.x - eye.x, dy = point.y - eye.y, dz = point.z - eye.z;
     const float flat = std::sqrt(dx * dx + dz * dz);
     constexpr float kDegrees = 57.29578f;
-    steer(player, rot, std::atan2(-dy, flat) * kDegrees,
-          std::atan2(-dx, dz) * kDegrees, flat > 0.2f);
+    posePitch = std::atan2(-dy, flat) * kDegrees;
+    poseYaw = std::atan2(-dx, dz) * kDegrees;
+    poseHasYaw = flat > 0.2f;
+}
+
+// The game copies the camera angle onto the player here, so change the head afterwards
+void cameraHook(void *self, void *context, void *player) {
+    cameraOriginal(self, context, player);
+    if (!poseActive || !player || player != localPlayer.load()) return;
+    if (auto *rot = field<Vec2 *>(player, kRotation)) rot->pitch = posePitch;
+    if (poseHasYaw) setHead(player, poseYaw, poseYaw);
 }
 
 void scaffold(void *player) {
     if (localPlayer.exchange(player) != player) { // new world or respawn
         gameMode = nullptr;
+        poseActive = false;
         active = false;
     }
     auto *state = field<void *>(player, kStateVector);
@@ -192,11 +170,12 @@ void scaffold(void *player) {
     if (!state || !rot || !dimension) return;
     void *region = field<void *>(dimension, kBlockSource);
     void *stack = getCarried(player);
-    const bool enabled = moduleOn && (!showShortcut || shortcutOn);
+    const bool enabled = moduleOn && !paused;
     if (!enabled || !region || !stack ||
         !field<std::uint8_t>(stack, kStackValid) || !field<std::uint8_t>(stack, kStackCount) ||
         (!skipCheck && !field<void *>(stack, kStackBlock))) {
         active = false;
+        poseActive = false;
         return;
     }
 
@@ -206,10 +185,9 @@ void scaffold(void *player) {
         levelY = footY;
         lastPos = pos;
         hasAim = false;
-        backYaw = wrap(rot->yaw + 180.0f);
         active = true;
     }
-    turnHead(player, rot, pos, BlockPos{static_cast<int>(std::floor(pos.x)), footY,
+    turnHead(rot, pos, BlockPos{static_cast<int>(std::floor(pos.x)), footY,
                                         static_cast<int>(std::floor(pos.z))});
     if (!lockY || footY < levelY) levelY = footY; // follow you until locked, or after a drop
     if (!gameMode.load()) return; // needs one manual placement first
@@ -259,25 +237,24 @@ constexpr const char *kIconOn =
 
 void updateButton() {
     pl::modmenu::unregisterButton("scaffold.Button");
-    shortcutOn = false;
+    paused = false;
     if (!moduleOn || !showShortcut) return;
     pl::modmenu::ButtonBuilder("scaffold.Button", "Scaffold")
         .moduleId("scaffold")
         .behavior(pl::modmenu::ButtonBehavior::Toggle)
         .stylePreset(pl::modmenu::ButtonStylePreset::Accent)
         .styleColors(0x00000001, 0x00000001, 0x00000001)
-        .svgIcon(kIconOff)
-        .activeSvgIcon(kIconOn)
+        .svgIcon(kIconOn)
+        .activeSvgIcon(kIconOff)
         .onEvent([](std::string_view, pl::modmenu::ButtonEvent event, float value) {
-            if (event == pl::modmenu::ButtonEvent::StateChanged) shortcutOn = value > 0.5f;
+            if (event == pl::modmenu::ButtonEvent::StateChanged) paused = value > 0.5f;
         })
         .registerButton();
 }
 
 // The button is created when the module is switched on in the menu
 void onToggle(std::string_view, bool value) {
-    moduleOn = value;
-    updateButton();
+    if (moduleOn.exchange(value) != value) updateButton();
 }
 
 void onConfig(std::string_view, std::string_view key, std::string_view value) {
@@ -291,7 +268,7 @@ void onConfig(std::string_view, std::string_view key, std::string_view value) {
     } else if (key == "lockY") lockY = on;
     else if (key == "skipCheck") skipCheck = on;
     else if (key == "delay") placeDelay = std::clamp(static_cast<int>(std::strtof(text.c_str(), nullptr)), 0, 10);
-    else if (key == "shortcut") { showShortcut = on; updateButton(); }
+    else if (key == "shortcut") { if (showShortcut.exchange(on) != on) updateButton(); }
     else if (key == "turnSpeed") turnSpeed = std::clamp(std::strtof(text.c_str(), nullptr), 10.0f, 180.0f);
     else if (key == "extend") extend = std::clamp(std::strtof(text.c_str(), nullptr), 0.0f, 2.5f);
 }
@@ -317,6 +294,7 @@ public:
         mRunning = false;
         if (mWorker.joinable()) mWorker.join();
         mTick.reset();
+        mCamera.reset();
         mGameUse.reset();
         mSurvivalUse.reset();
         return true;
@@ -339,7 +317,7 @@ private:
 
     void registerMenu(const std::string &status) {
         using pl::modmenu::ConfigType;
-        const std::string title = "[Scaffold] 1.7 " + status;
+        const std::string title = "[Scaffold] 1.9 " + status;
         pl::modmenu::ModuleBuilder builder("scaffold", title.c_str());
         builder.description("Places blocks under your feet. By Goolamboi[me]")
             .modId(mId)
@@ -374,19 +352,24 @@ private:
         void *survivalUse = find(sig::SurvivalModeUseItemOn, "survivalUse");
         getCarried = reinterpret_cast<CarriedFn>(find(sig::PlayerGetCarriedItem, "item"));
         getBlock = reinterpret_cast<GetBlockFn>(find(sig::BlockSourceGetBlock, "block"));
-        applyTurn = reinterpret_cast<TurnFn>(find(sig::LocalPlayerApplyTurnDelta, "turn"));
-        if (!missing.empty()) return "MISSING:" + missing;
+        void *camera = find(sig::UpdatePlayerFromCamera, "camera");
+        setHead = reinterpret_cast<SetHeadFn>(find(sig::ActorSetHeadRotation, "head"));
+        // "camera" and "head" only affect the head pose
+        const bool placingMissing = !tick || !gameUse || !survivalUse || !getCarried || !getBlock;
+        if (placingMissing) return "MISSING:" + missing;
         if (!attach(mGameUse, gameUse, &gameUseHook, &gameUseOriginal) ||
             !attach(mSurvivalUse, survivalUse, &survivalUseHook, &survivalUseOriginal) ||
             !attach(mTick, tick, &tickHook, &tickOriginal))
             return "HOOK FAILED";
+        if (!camera || !setHead || !attach(mCamera, camera, &cameraHook, &cameraOriginal))
+            return "OK (no head)";
         return "OK";
     }
 
     std::string mId;
     std::thread mWorker;
     std::atomic<bool> mRunning{false};
-    pl::memory::HookHandle mTick, mGameUse, mSurvivalUse;
+    pl::memory::HookHandle mTick, mGameUse, mSurvivalUse, mCamera;
 };
 } // namespace
 
