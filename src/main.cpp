@@ -1,4 +1,4 @@
-// Killaura by Goolamboi[me] - Minecraft 1.26.71 (arm64). Only for servers that allow it.
+// [Scaffold] by Goolamboi[me] - for Minecraft 1.26.71 (arm64)
 #include <pl/Logger.hpp>
 #include <pl/Mod.hpp>
 #include <pl/ModMenu.hpp>
@@ -7,113 +7,211 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <vector>
 
 #include "Scanner.hpp"
 #include "Signatures.hpp"
 
 namespace {
+struct Vec2 { float pitch, yaw; };
 struct Vec3 { float x, y, z; };
+struct BlockPos { int x, y, z; };
 
-// Offsets from BedrockTools 1.5.18; kGameModePlayer is inferred
-constexpr std::size_t kLevel = 0x1F0, kStateVector = 0x230, kGameModePlayer = 0x8;
+// From BedrockTools 1.5.18
+constexpr std::size_t kDimension = 0x1E0, kStateVector = 0x230, kRotation = 0x240;
+constexpr std::size_t kBlockSource = 208, kStackCount = 0x22, kStackValid = 0x23;
+// Inferred from class layout, NOT confirmed: check these first if nothing is placed
+constexpr std::size_t kStackBlock = 0x18, kGameModePlayer = 0x8;
+
+constexpr float kEyeHeight = 1.62f, kLookDownPitch = 80.0f;
 
 using TickFn = void (*)(void *);
-using AttackFn = bool (*)(void *, void *, bool, const void *);
-using ActorListFn = std::vector<void *> (*)(const void *);
-using IsPlayerFn = bool (*)(void *);
+using CarriedFn = void *(*)(void *);
+using GetBlockFn = const void *(*)(void *, const BlockPos &);
+using UseItemOnFn = std::uint32_t (*)(void *, void *, const BlockPos *, std::uint8_t,
+                                      const Vec3 *, std::uint32_t, const void *, bool);
 
 TickFn tickOriginal;
-AttackFn attackOriginal;
-ActorListFn actorList;
-IsPlayerFn isPlayer;
+UseItemOnFn gameUseOriginal, survivalUseOriginal;
+CarriedFn getCarried;
+GetBlockFn getBlock;
 
-std::atomic<bool> enabled{false};
-std::atomic<float> range{3.5f};
-std::atomic<int> speed{8}; // hits per second
+// Settings from the mod menu
+std::atomic<bool> enabled{false}, lookDown{true}, lockY{false};
+std::atomic<float> turnSpeed{90.0f}, extend{0.5f};
 
-std::atomic<void *> localPlayer{nullptr}, gameMode{nullptr};
+// Learned from the player's first manual block placement
+std::atomic<void *> localPlayer{nullptr};
+std::atomic<void *> gameMode{nullptr};
+UseItemOnFn useItemOn;
+std::uint32_t interaction;
+bool hitIsRelative;
+
+// Game thread only
+bool active, placing;
+int levelY;
+Vec3 lastPos;
 
 template <class T> T &field(const void *obj, std::size_t offset) {
     return *reinterpret_cast<T *>(reinterpret_cast<std::uintptr_t>(obj) + offset);
 }
 
-// Learns the GameMode from your first manual hit
-bool attackHook(void *gm, void *target, bool sound, const void *hit) {
+void learn(UseItemOnFn fn, void *gm, const BlockPos *pos, const Vec3 *hit,
+           std::uint32_t mode) {
     void *player = localPlayer.load();
-    if (gm && player && field<void *>(gm, kGameModePlayer) == player) gameMode = gm;
-    return attackOriginal(gm, target, sound, hit);
+    // Ignore the built-in server's own GameMode in local worlds
+    if (placing || !player || !gm || !pos || !hit ||
+        field<void *>(gm, kGameModePlayer) != player) return;
+    auto rel = [](float v) { return v > -0.01f && v < 1.01f; };
+    hitIsRelative = rel(hit->x) && rel(hit->y) && rel(hit->z);
+    interaction = mode;
+    useItemOn = fn;
+    gameMode = gm;
 }
 
-void aura(void *player) {
-    if (localPlayer.exchange(player) != player) gameMode = nullptr;
-    void *gm = gameMode.load();
-    if (!enabled || !gm) return;
+std::uint32_t gameUseHook(void *gm, void *item, const BlockPos *pos, std::uint8_t face,
+                          const Vec3 *hit, std::uint32_t mode, const void *block, bool first) {
+    learn(gameUseOriginal, gm, pos, hit, mode);
+    return gameUseOriginal(gm, item, pos, face, hit, mode, block, first);
+}
 
-    static std::chrono::steady_clock::time_point last;
-    const auto now = std::chrono::steady_clock::now();
-    if (now - last < std::chrono::milliseconds(1000 / speed.load())) return;
+std::uint32_t survivalUseHook(void *gm, void *item, const BlockPos *pos, std::uint8_t face,
+                              const Vec3 *hit, std::uint32_t mode, const void *block, bool first) {
+    // Set the flag so a nested GameMode call does not replace the outer function
+    const bool outer = !placing;
+    if (outer) learn(survivalUseOriginal, gm, pos, hit, mode);
+    placing = true;
+    const auto result = survivalUseOriginal(gm, item, pos, face, hit, mode, block, first);
+    if (outer) placing = false;
+    return result;
+}
 
-    void *level = field<void *>(player, kLevel);
-    auto *mine = field<Vec3 *>(player, kStateVector);
-    if (!level || !mine) return;
-
-    void *best = nullptr;
-    Vec3 bestPos{};
-    float bestDistance = range.load() * range.load();
-    for (void *actor : actorList(level)) { // players only
-        if (!actor || actor == player || !isPlayer(actor)) continue;
-        auto *theirs = field<Vec3 *>(actor, kStateVector);
-        if (!theirs) continue;
-        const float dx = theirs->x - mine->x, dy = theirs->y - mine->y, dz = theirs->z - mine->z;
-        const float distance = dx * dx + dy * dy + dz * dz;
-        // Skip your own copy in the built-in server
-        if (distance > 0.04f && distance <= bestDistance) {
-            best = actor;
-            bestPos = *theirs;
-            bestDistance = distance;
+bool tryPlace(void *region, const void *air, void *stack, const BlockPos &target) {
+    if (getBlock(region, target) != air) return false;
+    // {neighbour offset, face of that neighbour that touches the target}
+    static constexpr int sides[5][4] = {
+        {0, -1, 0, 1}, {-1, 0, 0, 5}, {1, 0, 0, 4}, {0, 0, -1, 3}, {0, 0, 1, 2}};
+    for (const auto &s : sides) {
+        const BlockPos support{target.x + s[0], target.y + s[1], target.z + s[2]};
+        const void *block = getBlock(region, support);
+        if (block == air) continue;
+        const float base = 0.5f;
+        Vec3 hit{base - 0.5f * s[0], base - 0.5f * s[1], base - 0.5f * s[2]};
+        if (!hitIsRelative) {
+            hit.x += support.x; hit.y += support.y; hit.z += support.z;
         }
+        placing = true;
+        useItemOn(gameMode.load(), stack, &support, static_cast<std::uint8_t>(s[3]),
+                  &hit, interaction, block, true);
+        placing = false;
+        return true;
     }
-    if (!best) return;
-    last = now;
-    attackOriginal(gm, best, true, &bestPos);
+    return false;
+}
+
+void stop(Vec2 *rot) {
+    (void)rot;
+    active = false;
+}
+
+void scaffold(void *player) {
+    if (localPlayer.exchange(player) != player) { // new world or respawn
+        gameMode = nullptr;
+        active = false;
+    }
+    // A pause in ticks means a menu or a world change: drop the old GameMode
+    static std::chrono::steady_clock::time_point lastTick;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastTick > std::chrono::milliseconds(500)) {
+        gameMode = nullptr;
+        active = false;
+    }
+    lastTick = now;
+    auto *state = field<void *>(player, kStateVector);
+    auto *rot = field<Vec2 *>(player, kRotation);
+    void *dimension = field<void *>(player, kDimension);
+    if (!state || !rot || !dimension) return;
+    void *region = field<void *>(dimension, kBlockSource);
+    void *stack = getCarried(player);
+    if (!enabled || !gameMode.load() || !region || !stack ||
+        !field<std::uint8_t>(stack, kStackValid) || !field<std::uint8_t>(stack, kStackCount) ||
+        !field<void *>(stack, kStackBlock)) {
+        stop(rot);
+        return;
+    }
+
+    const Vec3 pos = field<Vec3>(state, 0);
+    const int footY = static_cast<int>(std::floor(pos.y - kEyeHeight - 0.2f));
+    if (!active) {
+        levelY = footY;
+        lastPos = pos;
+        active = true;
+    }
+
+
+    float dx = pos.x - lastPos.x, dz = pos.z - lastPos.z;
+    lastPos = pos;
+    const float length = std::sqrt(dx * dx + dz * dz);
+    const float reach = length > 0.01f ? extend.load() / length : 0.0f;
+    const BlockPos target{static_cast<int>(std::floor(pos.x + dx * reach)),
+                          lockY ? levelY : footY,
+                          static_cast<int>(std::floor(pos.z + dz * reach))};
+
+    const void *air = getBlock(region, BlockPos{0, 32767, 0});
+    static int cooldown;
+    if (cooldown > 0) { --cooldown; return; }
+    if (getBlock(region, target) != air) return;
+    cooldown = 3; // at most 5 blocks per second
+    if (tryPlace(region, air, stack, target)) return;
+    // Diagonal gap: fill a side block first, the target follows on the next tick
+    for (const BlockPos side : {BlockPos{target.x - 1, target.y, target.z},
+                                BlockPos{target.x + 1, target.y, target.z},
+                                BlockPos{target.x, target.y, target.z - 1},
+                                BlockPos{target.x, target.y, target.z + 1}}) {
+        if (tryPlace(region, air, stack, side)) return;
+    }
 }
 
 void tickHook(void *player) {
     tickOriginal(player);
-    if (player) aura(player);
+    if (player) scaffold(player);
 }
 
 void onToggle(std::string_view, bool value) { enabled = value; }
 
 void onConfig(std::string_view, std::string_view key, std::string_view value) {
-    const float number = std::strtof(std::string(value).c_str(), nullptr);
-    if (key == "range") range = std::clamp(number, 2.0f, 50.0f);
-    else if (key == "speed") speed = std::clamp(static_cast<int>(number), 1, 15);
+    const std::string text(value);
+    const bool on = text == "true" || text == "1";
+    if (key == "lookDown") lookDown = on;
+    else if (key == "lockY") lockY = on;
+    else if (key == "turnSpeed") turnSpeed = std::clamp(std::strtof(text.c_str(), nullptr), 10.0f, 180.0f);
+    else if (key == "extend") extend = std::clamp(std::strtof(text.c_str(), nullptr), 0.0f, 2.5f);
 }
 
-class Killaura {
+class Scaffold {
 public:
-    static Killaura &instance() { static Killaura mod; return mod; }
+    static Scaffold &instance() { static Scaffold mod; return mod; }
 
     bool load(pl::mod::ModContext &context) { mId = context.id(); return true; }
 
     bool enable(pl::mod::ModContext &) {
         using pl::modmenu::ConfigType;
-        pl::modmenu::ModuleBuilder builder("killaura", "Killaura");
-        builder.description("Hits the closest player in range. By Goolamboi[me]")
+        pl::modmenu::ModuleBuilder builder("scaffold", "[Scaffold] Safe");
+        builder.description("Places blocks under your feet. By Goolamboi[me]")
             .modId(mId)
             .defaultEnabled(false)
             .hideInHudEditor(true)
             .onToggle(onToggle)
             .onConfigChanged(onConfig);
-        builder.config("range", "Range", ConfigType::SliderFloat, "3.5", "2.0", "50.0", "");
-        builder.config("speed", "Hits Per Second", ConfigType::SliderInt, "8", "1", "15", "");
+        builder.config("lookDown", "Look Down at Block", ConfigType::Toggle, "true", "", "", "");
+        builder.config("lockY", "Lock Y-Level", ConfigType::Toggle, "false", "", "", "");
+        builder.config("turnSpeed", "Rotation Speed", ConfigType::SliderFloat, "90.0", "10.0", "180.0", "");
+        builder.config("extend", "Extend Distance", ConfigType::SliderFloat, "0.5", "0.0", "2.5", "");
         if (!builder.registerModule()) log("Menu registration failed");
         mRunning = true;
         mWorker = std::thread([this] { install(); });
@@ -125,7 +223,8 @@ public:
         mRunning = false;
         if (mWorker.joinable()) mWorker.join();
         mTick.reset();
-        mAttack.reset();
+        mGameUse.reset();
+        mSurvivalUse.reset();
         return true;
     }
 
@@ -133,7 +232,7 @@ public:
 
 private:
     static void log(const char *message) {
-        pl::log::Logger::getOrCreate("Killaura").error("{}", message);
+        pl::log::Logger::getOrCreate("Scaffold").error("{}", message);
     }
 
     template <class Fn> static bool attach(pl::memory::HookHandle &handle, void *target,
@@ -150,14 +249,16 @@ private:
         if (!mRunning) return;
 
         void *tick = scan::find(sig::NormalTick);
-        void *attack = scan::find(sig::GameModeAttackInternal);
-        actorList = reinterpret_cast<ActorListFn>(scan::find(sig::LevelGetRuntimeActorList));
-        isPlayer = reinterpret_cast<IsPlayerFn>(scan::find(sig::ActorIsPlayer));
-        if (!tick || !attack || !actorList || !isPlayer) {
+        void *gameUse = scan::find(sig::GameModeUseItemOn);
+        void *survivalUse = scan::find(sig::SurvivalModeUseItemOn);
+        getCarried = reinterpret_cast<CarriedFn>(scan::find(sig::PlayerGetCarriedItem));
+        getBlock = reinterpret_cast<GetBlockFn>(scan::find(sig::BlockSourceGetBlock));
+        if (!tick || !gameUse || !survivalUse || !getCarried || !getBlock) {
             log("Inactive: a signature did not match exactly once");
             return;
         }
-        if (!attach(mAttack, attack, &attackHook, &attackOriginal) ||
+        if (!attach(mGameUse, gameUse, &gameUseHook, &gameUseOriginal) ||
+            !attach(mSurvivalUse, survivalUse, &survivalUseHook, &survivalUseOriginal) ||
             !attach(mTick, tick, &tickHook, &tickOriginal))
             log("A hook failed to install");
     }
@@ -165,9 +266,8 @@ private:
     std::string mId;
     std::thread mWorker;
     std::atomic<bool> mRunning{false};
-    pl::memory::HookHandle mTick, mAttack;
+    pl::memory::HookHandle mTick, mGameUse, mSurvivalUse;
 };
 } // namespace
 
-PL_REGISTER_MOD(Killaura, Killaura::instance())
- 
+PL_REGISTER_MOD(Scaffold, Scaffold::instance())
